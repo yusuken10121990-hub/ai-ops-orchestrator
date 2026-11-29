@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-11-29T03:16:56.421Z",
+  "generated_at": "2026-11-29T08:53:56.550Z",
   "note": "受託システムの一覧(営業台帳の自動追加用・公開して問題ない項目のみ)",
   "systems": [
     {
@@ -144,6 +144,15 @@
       "url": "https://web-production-d9baf5ef.up.railway.app",
       "status": "building",
       "addedAt": "2026-11-19",
+      "source": "ledger"
+    },
+    {
+      "id": "zerosys-studio",
+      "name": "ZEROSYS STUDIO（日本向け生成AI制作サービス Web/PWA/iOS/Android）",
+      "client": "",
+      "url": "UNKNOWN",
+      "status": "building",
+      "addedAt": "2026-11-29",
       "source": "ledger"
     }
   ]

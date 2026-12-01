@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01T03:10:49.707Z",
+  "generated_at": "2026-12-01T03:54:10.358Z",
   "note": "受託システムの一覧(営業台帳の自動追加用・公開して問題ない項目のみ)",
   "systems": [
     {
@@ -153,6 +153,15 @@
       "url": "UNKNOWN",
       "status": "building",
       "addedAt": "2026-11-29",
+      "source": "ledger"
+    },
+    {
+      "id": "zerosys-partner-portal",
+      "name": "ZEROSYS 代理店ポータル(本部/management・代理店/partner/login)",
+      "client": "",
+      "url": "",
+      "status": "building",
+      "addedAt": "2026-12-01",
       "source": "ledger"
     }
   ]

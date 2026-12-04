@@ -226,7 +226,64 @@ async function sentinelJsonCheck(sys) {
   return result;
 }
 
-async function ghActionsCheck(sys) {
+// 2026-12-04 fix: GitHub APIの一過性エラー(403レート制限/429/5xx)でghActionsCheck/
+// ghWorkflowCheckが即skipped/ngにしてしまう問題。実測(2026-12-04 07:01 JSTのチェックで
+// healthMethod:"gh-workflow"のops-auto-repair/security-dailyがgh-api-403)では、同一run内の
+// 同一トークン・同一リポジトリへの別のgh-actionsチェック(research-quality-learning)は成功
+// していたため、恒久的な権限障害ではなくレート制限/API揺らぎと判明。既存のhttpCheckWithRetry
+// と同様に、一過性エラーのみ最大2回まで再試行してから(合計3回試行)最終判定する。404/401等の
+// 非一過性エラーは従来どおり即座に返す(再試行しない)。
+const GH_RETRY_MAX_ATTEMPTS = 3;
+// テストで待機を短縮できるよう上限をenv変数で差し替え可能にする(本番は30秒上限)。
+const GH_RETRY_WAIT_CAP_MS = Number(process.env.HEALTH_CHECK_GH_RETRY_CAP_MS) || 30000;
+
+function isTransientGhStatus(status) {
+  return status === 403 || status === 429 || status >= 500;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// 再試行の待機時間: Retry-After(秒)やx-ratelimit-reset(epoch秒)ヘッダがあれば尊重し、
+// 無ければ既存のretryWaitMs()(20-30秒)を流用する。いずれも30秒(テスト時はenv変数の値)で
+// キャップし、ワークフロー全体の実行時間が膨らみすぎないようにする。
+function ghRetryWaitMs(res) {
+  if (res) {
+    const retryAfter = Number(res.headers?.get?.('retry-after'));
+    if (Number.isFinite(retryAfter) && retryAfter > 0) {
+      return Math.min(retryAfter * 1000, GH_RETRY_WAIT_CAP_MS);
+    }
+    const reset = Number(res.headers?.get?.('x-ratelimit-reset'));
+    if (Number.isFinite(reset) && reset > 0) {
+      const waitMs = reset * 1000 - Date.now();
+      if (waitMs > 0) return Math.min(waitMs, GH_RETRY_WAIT_CAP_MS);
+    }
+  }
+  return Math.min(retryWaitMs(), GH_RETRY_WAIT_CAP_MS);
+}
+
+// GitHub APIを一過性エラー(403/429/5xx)またはfetch自体の例外(ネットワーク/タイムアウト)に対し
+// 最大2回まで再試行する(合計3回試行)。404/401等の非一過性エラーおよび2xxは即座に返す。
+export async function fetchGhApiWithRetry(url, headers) {
+  let lastError;
+  for (let attempt = 1; attempt <= GH_RETRY_MAX_ATTEMPTS; attempt++) {
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (res.ok || !isTransientGhStatus(res.status) || attempt === GH_RETRY_MAX_ATTEMPTS) {
+        return res;
+      }
+      await sleepMs(ghRetryWaitMs(res));
+    } catch (e) {
+      lastError = e;
+      if (attempt === GH_RETRY_MAX_ATTEMPTS) throw e;
+      await sleepMs(ghRetryWaitMs(null));
+    }
+  }
+  throw lastError;
+}
+
+export async function ghActionsCheck(sys) {
   const slug = extractGhRepoSlug(sys);
   if (!slug) {
     return { status: 'skipped', reason: 'no-gh-repo-slug-in-_deploy_note' };
@@ -234,10 +291,7 @@ async function ghActionsCheck(sys) {
   try {
     const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
     if (GITHUB_TOKEN) headers.Authorization = `Bearer ${GITHUB_TOKEN}`;
-    const res = await fetch(`https://api.github.com/repos/${slug}/actions/runs?per_page=5`, {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const res = await fetchGhApiWithRetry(`https://api.github.com/repos/${slug}/actions/runs?per_page=5`, headers);
     if (!res.ok) return { status: 'skipped', reason: `gh-api-${res.status}` };
     const data = await res.json();
     const runs = data.workflow_runs || [];
@@ -264,15 +318,17 @@ async function ghActionsCheck(sys) {
 //   healthMethod:"login-redirect" + expectRedirectHost
 //     -> owner-only web apps (Apps Script "only me"): anonymous GET must 3xx to the login host.
 //        A deleted deployment answers 404, a page opened to the public answers 200: both ng.
-async function ghWorkflowCheck(sys) {
+export async function ghWorkflowCheck(sys) {
   const maxH = typeof sys.maxAgeHours === 'number' ? sys.maxAgeHours : 36;
   try {
     const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
     if (GITHUB_TOKEN) headers.Authorization = `Bearer ${GITHUB_TOKEN}`;
-    const res = await fetch(`https://api.github.com/repos/${sys.ghRepo}/actions/workflows/${sys.ghWorkflow}/runs?per_page=10`, {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    // 2026-12-04 fix: ghActionsCheckと同じ理由で一過性のgh-apiエラーを再試行する
+    // (fetchGhApiWithRetryの定義・コメントはghActionsCheckの直前を参照)。
+    const res = await fetchGhApiWithRetry(
+      `https://api.github.com/repos/${sys.ghRepo}/actions/workflows/${sys.ghWorkflow}/runs?per_page=10`,
+      headers
+    );
     if (!res.ok) return { status: 'ng', reason: `gh-api-${res.status}` };
     const runs = (await res.json()).workflow_runs || [];
     if (runs.length === 0) return { status: 'ng', reason: 'no-run-history' };

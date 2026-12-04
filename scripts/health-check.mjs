@@ -158,7 +158,64 @@ async function sentinelJsonCheck(sys) {
   }
 }
 
-async function ghActionsCheck(sys) {
+// 2026-12-04 fix: GitHub APIの一過性エラー(403レート制限/429/5xx)で即ng/skippedに
+// してしまう問題。実測(2026-12-04 07:01 JSTのチェックでops-auto-repair/security-daily
+// が gh-api-403)では、同じrun内の同一トークン・同一リポジトリへの別のgh-actionsチェック
+// (research-quality-learning)は成功していたため、恒久的な権限障害ではなくレート制限/
+// API揺らぎと判明。既存のhttpCheckWithRetryと同様に、一過性エラーのみ最大2回まで
+// 再試行してから(合計3回試行)最終判定する。404/401等の非一過性エラーは従来どおり
+// 即座に返す(再試行しない)。
+const GH_RETRY_MAX_ATTEMPTS = 3;
+// テストで待機を短縮できるよう上限をenv変数で差し替え可能にする(本番は30秒上限)。
+const GH_RETRY_WAIT_CAP_MS = Number(process.env.HEALTH_CHECK_GH_RETRY_CAP_MS) || 30000;
+
+function isTransientGhStatus(status) {
+  return status === 403 || status === 429 || status >= 500;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// 再試行の待機時間: Retry-After(秒)やx-ratelimit-reset(epoch秒)ヘッダがあれば尊重し、
+// 無ければ既存のretryWaitMs()(20-30秒)を流用する。いずれも30秒(テスト時はenv変数の値)で
+// キャップし、ワークフロー全体の実行時間が膨らみすぎないようにする。
+function ghRetryWaitMs(res) {
+  if (res) {
+    const retryAfter = Number(res.headers?.get?.('retry-after'));
+    if (Number.isFinite(retryAfter) && retryAfter > 0) {
+      return Math.min(retryAfter * 1000, GH_RETRY_WAIT_CAP_MS);
+    }
+    const reset = Number(res.headers?.get?.('x-ratelimit-reset'));
+    if (Number.isFinite(reset) && reset > 0) {
+      const waitMs = reset * 1000 - Date.now();
+      if (waitMs > 0) return Math.min(waitMs, GH_RETRY_WAIT_CAP_MS);
+    }
+  }
+  return Math.min(retryWaitMs(), GH_RETRY_WAIT_CAP_MS);
+}
+
+// GitHub APIを一過性エラー(403/429/5xx)またはfetch自体の例外(ネットワーク/タイムアウト)に対し
+// 最大2回まで再試行する(合計3回試行)。404/401等の非一過性エラーおよび2xxは即座に返す。
+export async function fetchGhApiWithRetry(url, headers) {
+  let lastError;
+  for (let attempt = 1; attempt <= GH_RETRY_MAX_ATTEMPTS; attempt++) {
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (res.ok || !isTransientGhStatus(res.status) || attempt === GH_RETRY_MAX_ATTEMPTS) {
+        return res;
+      }
+      await sleepMs(ghRetryWaitMs(res));
+    } catch (e) {
+      lastError = e;
+      if (attempt === GH_RETRY_MAX_ATTEMPTS) throw e;
+      await sleepMs(ghRetryWaitMs(null));
+    }
+  }
+  throw lastError;
+}
+
+export async function ghActionsCheck(sys) {
   const slug = extractGhRepoSlug(sys);
   if (!slug) {
     return { status: 'skipped', reason: 'no-gh-repo-slug-in-_deploy_note' };
@@ -166,10 +223,7 @@ async function ghActionsCheck(sys) {
   try {
     const headers = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
     if (GITHUB_TOKEN) headers.Authorization = `Bearer ${GITHUB_TOKEN}`;
-    const res = await fetch(`https://api.github.com/repos/${slug}/actions/runs?per_page=5`, {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const res = await fetchGhApiWithRetry(`https://api.github.com/repos/${slug}/actions/runs?per_page=5`, headers);
     if (!res.ok) return { status: 'skipped', reason: `gh-api-${res.status}` };
     const data = await res.json();
     const runs = data.workflow_runs || [];

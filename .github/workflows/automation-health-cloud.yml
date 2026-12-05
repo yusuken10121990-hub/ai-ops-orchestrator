@@ -74,7 +74,8 @@ jobs:
           echo "ran=true" >> "$GITHUB_OUTPUT"
           set +e
           node config/scripts/hollow-run-scan.mjs | tee /tmp/patrol.txt
-          echo "rc=$?" >> "$GITHUB_OUTPUT"
+          # tee の終了コードではなく見回り本体の終了コードを使う（以前は tee の0で「問題なし」に化けていた）
+          echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
           exit 0
 
       - name: Report patrol results (one issue, auto-close when clean)

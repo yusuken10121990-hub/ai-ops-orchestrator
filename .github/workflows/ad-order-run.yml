@@ -6,6 +6,7 @@ name: ad-order-run
 # 2) 事前確認が通った案件だけ、SKILL ad-order-run を ADS_OWNER_ORDER_ID=案件ID で実行する。
 #    広告の変更系APIは ads-change-gate（preload と各repoの client.js）を通り、案件IDのある実行だけ通る。
 # dry_run=true: 本番台帳に触らない模擬案件で、事前確認だけを実接続（読み取りのみ）で行う。
+#    あわせて広告セット・広告／広告グループ・RSA の作成口の --dry-run（見本 spec の送信内容）を記録に出す。
 #    read_campaigns（既定 google:24080962490＝停止中の既存キャンペーン）の支出・状態も読むだけ確認する。
 #    ADS_OWNER_ORDER_ID を付けないため、広告への書き込みは関所で必ず拒否される。
 # 土台は zerosys-ad-pdca.yml（origin/master）の clone / 鍵 / 実行部分。
@@ -129,6 +130,15 @@ jobs:
             else
               node config/scripts/ad-order.mjs preflight --dry-run --save
             fi
+            # 広告セット・広告（Meta）／広告グループ・RSA（Google）の作成口: 見本 spec の送信内容だけを出す
+            # （--order なし＝一時台帳の模擬案件。広告APIへの書き込みなし・本番台帳は不変）
+            EX=config/scheduled-tasks/ad-order-run/examples
+            for pair in adset:meta-adset ad:meta-ad adgroup:google-adgroup rsa:google-rsa; do
+              lv="${pair%%:*}"; f="${pair#*:}"
+              echo "::group::作成口 create-${lv} --dry-run（${f}.json）"
+              if node config/scripts/ad-order.mjs "create-${lv}" --dry-run --spec "${EX}/${f}.json"; then echo "create-${lv}: DRY_RUN OK"; else echo "create-${lv}: dry-run 失敗（終了コード $?）"; fi
+              echo "::endgroup::"
+            done
             echo "ready=" >> "$GITHUB_OUTPUT"
             exit 0
           fi

@@ -60,6 +60,8 @@ jobs:
       - name: Automation health BOM/schema regression (orchestrator-local)
         run: node scripts/automation-health-bom-e2e.mjs
 
+      # full regression の対象は config 側 memory/governance/qa-policy.json の test_suites（group=full_regression）。
+      # 2026-12-05: 予算の広告案件の総合試験 ad-order-e2e（模擬媒体・一時台帳のみ）をここに登録済み。
       - name: Build required test manifest (full)
         working-directory: config
         run: node scripts/qa-gate.mjs manifest --tier R4

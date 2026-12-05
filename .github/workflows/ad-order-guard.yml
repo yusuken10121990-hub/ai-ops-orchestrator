@@ -104,9 +104,12 @@ jobs:
           existing=$(gh issue list -R "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
           if [ -n "${existing}" ]; then gh issue comment -R "${GITHUB_REPOSITORY}" "${existing}" --body "支出の確認が復旧しました。自動で閉じます。" && gh issue close -R "${GITHUB_REPOSITORY}" "${existing}"; fi
 
+      # 台帳の同時書き込み対策（ad-order-run と同時に push して衝突しても、fetch→rebase の中で
+      # scripts/ad-order-merge.mjs が意味統合する＝停止を上書きで消さない・両側の更新を残す）
       - name: Commit & push ledger / status to private config repo (SSH)
         working-directory: config
         run: |
+          node scripts/ad-order-merge.mjs --install .
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add memory/ad-orders

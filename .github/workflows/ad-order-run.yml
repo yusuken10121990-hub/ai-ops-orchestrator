@@ -6,6 +6,7 @@ name: ad-order-run
 # 2) 事前確認が通った案件だけ、SKILL ad-order-run を ADS_OWNER_ORDER_ID=案件ID で実行する。
 #    広告の変更系APIは ads-change-gate（preload と各repoの client.js）を通り、案件IDのある実行だけ通る。
 # dry_run=true: 本番台帳に触らない模擬案件で、事前確認だけを実接続（読み取りのみ）で行う。
+#    read_campaigns（既定 google:24080962490＝停止中の既存キャンペーン）の支出・状態も読むだけ確認する。
 #    ADS_OWNER_ORDER_ID を付けないため、広告への書き込みは関所で必ず拒否される。
 # 土台は zerosys-ad-pdca.yml（origin/master）の clone / 鍵 / 実行部分。
 on:
@@ -19,6 +20,10 @@ on:
         description: "true なら書き込みなし・事前確認だけ（模擬案件）"
         required: false
         default: "false"
+      read_campaigns:
+        description: "dry_run のとき実接続で支出・状態を読むだけのキャンペーン（platform:ID をカンマ区切り。書き込みなし）"
+        required: false
+        default: "google:24080962490"
   schedule:
     - cron: "52 1 * * *"   # JST 10:52（zerosys-ad-pdca 09:40 の後）
 
@@ -114,10 +119,16 @@ jobs:
           META_API_VERSION: ${{ secrets.META_API_VERSION }}
           MODE: ${{ steps.targets.outputs.mode }}
           ORDERS: ${{ steps.targets.outputs.orders }}
+          READS: ${{ github.event.inputs.read_campaigns }}
         run: |
           if [ "${MODE}" = "dry_run" ]; then
             # 書き込みなし: ADS_OWNER_ORDER_ID を付けない（関所が全書き込みを拒否する）
-            node config/scripts/ad-order.mjs preflight --dry-run --save
+            # --read: 既存キャンペーンの支出・状態を実接続で読むだけ（費用ゼロ）。結果は last-dryrun-preflight.json
+            if [ -n "${READS}" ]; then
+              node config/scripts/ad-order.mjs preflight --dry-run --save --read "${READS}"
+            else
+              node config/scripts/ad-order.mjs preflight --dry-run --save
+            fi
             echo "ready=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -149,10 +160,13 @@ jobs:
           chmod +x scripts/run-loop.sh
           bash scripts/run-loop.sh ad-order-run
 
+      # 台帳の同時書き込み対策（ad-order-guard と同時に push して衝突しても、fetch→rebase の中で
+      # scripts/ad-order-merge.mjs が意味統合する＝見張りの停止を上書きで消さない・作成の記録も残す）
       - name: Commit & push ledger to private config repo (SSH)
         if: always() && steps.targets.outcome == 'success'
         working-directory: config
         run: |
+          node scripts/ad-order-merge.mjs --install .
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A

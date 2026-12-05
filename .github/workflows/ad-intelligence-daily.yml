@@ -1,0 +1,170 @@
+name: ad-intelligence-daily
+
+# 毎日のマーケティング学習（2026-12-05 新設）。
+# 既存の広告インテリジェンス担当(config/agents/ad-intelligence.md)の継続学習を、ローカル専用(無効)から
+# クラウドの無人実行へ移した。SKILL本体は config/scheduled-tasks/ad-intelligence-daily/SKILL.md。
+# 外部の新情報だけを扱う（自社LPの実測分析は ad-lp-daily-learning、自社広告の運用判断は ad-pdca-daily /
+# zerosys-ad-pdca の担当で、ここでは行わない）。
+#
+# 時刻: 既存設定の「毎日 JST 7:15」を採用 = UTC 22:15。
+#   同じ時間帯の他ジョブ: seo-daily / rules-propagate / meo-review-api = UTC22:00、
+#   geo-daily / seo-daily-zerosys = UTC22:30、ad-lp-daily-learning = UTC21:45(最大60分)。
+#   15分ずらしで開始が重ならない。config への push 競合は git-push-retry.sh が吸収する。
+#   広告系の ad-pdca-daily(UTC1:10) / zerosys-ad-pdca(UTC0:40) / business-os-daily(UTC0:12) とは2時間以上離れている。
+# 注意: GitHub の cron は混雑時に間引かれることがある。LLMを使うため cron-backfill の対象外。
+#   取りこぼしは見回り(hollow-run-scan)が learning-runs.json の last_pass_at(36時間)で検知する。
+#
+# 費用と安全の上限:
+#   - job 全体 55分 / Claude 1回目 20分・2回目(再試行) 15分 / Claude の支出上限 CLAUDE_MAX_BUDGET_USD
+#   - 1日の調査量は learning-rotation.json の上限（領域ごとの取得数・保存数）
+#   - 再試行は1回だけ。鍵切れ・利用上限のときは再試行しない
+#   - 広告の鍵は渡さない。さらに ads-change-gate-preload で広告APIへの書き込みを拒否する（ADS_OWNER_ORDER_ID は設定しない）
+#   - 金銭が動く操作は一切しない
+on:
+  schedule:
+    - cron: "15 22 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ad-intelligence-daily
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Checkout orchestrator (public, scripts only)
+        uses: actions/checkout@v7
+
+      - name: 鍵の確認（config の鍵・Claude 実行の鍵）
+        env:
+          HAS_CONFIG_KEY: ${{ secrets.CONFIG_DEPLOY_KEY != '' }}
+          HAS_CLAUDE_OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          HAS_CLAUDE_API: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+        run: |
+          ok=1
+          if [ "${HAS_CONFIG_KEY}" != "true" ]; then
+            echo "::error title=鍵がありません::CONFIG_DEPLOY_KEY が未登録のため config を読めません"
+            ok=0
+          fi
+          if [ "${HAS_CLAUDE_OAUTH}" != "true" ] && [ "${HAS_CLAUDE_API}" != "true" ]; then
+            echo "::error title=鍵がありません::CLAUDE_CODE_OAUTH_TOKEN も ANTHROPIC_API_KEY も未登録のため Claude を実行できません"
+            ok=0
+          fi
+          [ "${ok}" = "1" ] || exit 1
+          echo "鍵の登録を確認しました"
+
+      - name: Setup SSH deploy key (config only)
+        env:
+          CONFIG_DEPLOY_KEY: ${{ secrets.CONFIG_DEPLOY_KEY }}
+        run: |
+          chmod +x scripts/setup-ssh-keys.sh
+          scripts/setup-ssh-keys.sh
+
+      - name: Checkout private config repo via deploy key (SSH)
+        id: clone
+        run: |
+          if ! git clone --depth 1 --branch main git@config-gh:yusuken10121990-hub/ai-ops-config.git config; then
+            echo "::error title=config の鍵が無効::CONFIG_DEPLOY_KEY で config を取得できませんでした（鍵の失効・削除の可能性）"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      # zerosys-ad-pdca で Claude セッション内の git commit が「Author identity unknown」で失敗していたため、
+      # Claude 実行前に設定しておく（run-loop.sh は config を ~/.claude へ写して実行する）。
+      - name: git の作成者を設定
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 今日の担当領域を決める（決定論）
+        run: node config/scripts/learning-rotation.mjs --write
+
+      - name: 学習の実行（1回目）
+        id: run1
+        env:
+          NODE_OPTIONS: --import ${{ github.workspace }}/scripts/ads-change-gate-preload.mjs
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: sonnet
+          CLAUDE_TIMEOUT_SECONDS: "1200"
+          CLAUDE_MAX_BUDGET_USD: "4"
+          CLAUDE_STREAM_PROGRESS: "1"
+        run: bash scripts/ad-intelligence-attempt.sh 1
+
+      - name: 検証（1回目）
+        id: verify1
+        working-directory: config
+        env:
+          LEARNING_ATTEMPT: "1"
+          LEARNING_CONTEXT: ${{ steps.run1.outputs.context }}
+        run: |
+          if node scripts/learning-verify.mjs; then
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+            echo "1回目の検証が通りませんでした。理由は上の「失敗理由」。"
+          fi
+
+      - name: 学習の実行（再試行・1回だけ）
+        id: run2
+        if: steps.verify1.outputs.result == 'fail' && steps.run1.outputs.retry == 'yes'
+        env:
+          NODE_OPTIONS: --import ${{ github.workspace }}/scripts/ads-change-gate-preload.mjs
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: sonnet
+          CLAUDE_TIMEOUT_SECONDS: "900"
+          CLAUDE_MAX_BUDGET_USD: "3"
+          CLAUDE_STREAM_PROGRESS: "1"
+        run: bash scripts/ad-intelligence-attempt.sh 2
+
+      - name: 検証（再試行後）
+        id: verify2
+        if: steps.run2.outcome == 'success'
+        working-directory: config
+        env:
+          LEARNING_ATTEMPT: "2"
+          LEARNING_CONTEXT: ${{ steps.run2.outputs.context }}
+        run: |
+          if node scripts/learning-verify.mjs; then
+            echo "result=pass" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=fail" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 失敗した回も実行記録(learning-runs.json)を残すため、検証の結果に関係なく保存する。
+      - name: Commit & push to private config repo (SSH)
+        if: always() && steps.clone.outcome == 'success'
+        working-directory: config
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no changes to commit"
+          else
+            git commit -m "chore: ad-intelligence-daily 毎日のマーケティング学習 ($(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M JST'))"
+            bash ../scripts/git-push-retry.sh git@config-gh:yusuken10121990-hub/ai-ops-config.git main
+          fi
+
+      - name: 結果の判定
+        if: always()
+        env:
+          V1: ${{ steps.verify1.outputs.result }}
+          V2: ${{ steps.verify2.outputs.result }}
+          CTX1: ${{ steps.run1.outputs.context }}
+          CTX2: ${{ steps.run2.outputs.context }}
+        run: |
+          if [ "${V1}" = "pass" ] || [ "${V2}" = "pass" ]; then
+            echo "毎日のマーケティング学習: 検証を通過しました"
+            exit 0
+          fi
+          echo "::error title=学習の検証が通りませんでした::1回目=${V1:-未実行}(${CTX1:-}) / 再試行=${V2:-未実行}(${CTX2:-})。詳細は config/memory/ad-pipeline/learning-runs.json の最新の runs"
+          exit 1

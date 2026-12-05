@@ -11,7 +11,12 @@ name: automation-health-cloud
 on:
   schedule:
     - cron: "8,38 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      force_patrol:
+        description: "見回りを今すぐ実行する（1日1回の間隔を無視）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -67,7 +72,7 @@ jobs:
           HRS_OUT: config/memory/hollow-run-scan.json
         run: |
           last=$(node -e "try{process.stdout.write(require('./config/memory/hollow-run-scan.json').at||'')}catch{}")
-          if [ -n "$last" ] && [ $(( $(date +%s) - $(date -d "$last" +%s) )) -lt 72000 ]; then
+          if [ "${{ inputs.force_patrol }}" != "true" ] && [ -n "$last" ] && [ $(( $(date +%s) - $(date -d "$last" +%s) )) -lt 72000 ]; then
             echo "patrol: 前回 $last から20時間未満のため今回は見回りなし（1日1回）"
             echo "ran=false" >> "$GITHUB_OUTPUT"; exit 0
           fi

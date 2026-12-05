@@ -25,7 +25,8 @@
 // 飛ぶだけで実害が大きいため、異常はJSONのfield/GitHub Actions outputで表現する)。
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename, relative } from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const CONFIG_DIR = process.env.CONFIG_DIR || 'config';
 const AI_BUSINESS_OPS_DIR = process.env.AI_BUSINESS_OPS_DIR || 'ai-business-ops';
@@ -62,6 +63,17 @@ async function main() {
 
   for (const a of roster) {
     const fr = agentFreshness(LEARNINGS_DIR, a.id, now);
+    // 2026-12-05: notePath が <ID>.md と違うエージェント(ad-pdca→ads-ops.md)は、enforcer が <ID>.md に書く。
+    // 新しい方を採用しないと永久に stale 判定になる(ads-ops 17日停止の原因)。
+    try {
+      const own = join(LEARNINGS_DIR, `${a.id}.md`);
+      const np = resolveLearningPath(LEARNINGS_DIR, a.id);
+      if (existsSync(own) && basename(String(np)) !== `${a.id}.md`) {
+        const iso = execFileSync('git', ['log', '-1', '--format=%cI', '--', relative(CONFIG_DIR, own)], { cwd: CONFIG_DIR, encoding: 'utf8' }).trim();
+        const t = iso ? new Date(iso) : null;
+        if (t && (!fr.mtime || t > fr.mtime)) { fr.mtime = t; fr.hoursSince = (now - t) / 3600e3; fr.dot = fr.hoursSince <= 24 ? '🟢' : fr.hoursSince <= 48 ? '🟠' : '🔴'; }
+      }
+    } catch { /* 取れなければ従来判定 */ }
     let status;
     if (fr.dot === '⚪') { status = 'none'; none++; }
     else if (fr.dot === '🟢') { status = 'green'; green++; }

@@ -1,0 +1,43 @@
+name: cron-backfill
+
+# 2026-12-05 オーナー許可「両方やっていいよ」（SHARED_RULES 51章）。
+# GitHub が定期起動を間引き、5分ごと・1時間ごとの処理が実際は約8時間に1回しか動いていなかった。
+# 予定（各ワークフローの cron）は変えずに、起動が抜けた回だけを補う。
+# 1つのジョブが約5時間40分のあいだ1分ごとに確認し、終わる前に自分自身を起動し直して途切れなく続ける。
+# 自分自身が間引かれて止まった時の保険として、30分ごとの cron でも起動する（同時に動くのは1つだけ）。
+# 補うのは無料で済む処理だけ（AI を呼ぶ・Netlify へデプロイする処理は対象外: 利用料が増えるため）。
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: cron-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+
+      - name: Backfill missed scheduled runs (every minute for ~5h40m)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BACKFILL_REF: ${{ github.ref_name }}
+        run: node scripts/cron-backfill.mjs --loop 340
+
+      - name: Restart myself so the watch never stops
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/cron-backfill.yml/dispatches" -f ref=${{ github.ref_name }}

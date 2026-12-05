@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-05T17:54:32.701Z",
+  "generated_at": "2026-12-05T18:24:16.989Z",
   "note": "systems.json(非公開)のうちstatus:liveの監視に必要な安全なフィールドのみを公開したサブセット。哨戒B(Netlify Scheduled Function)が認証なしで参照する。",
   "systems": [
     {

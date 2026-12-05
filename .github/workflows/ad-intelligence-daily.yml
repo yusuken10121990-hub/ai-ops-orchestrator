@@ -11,8 +11,11 @@ name: ad-intelligence-daily
 #   geo-daily / seo-daily-zerosys = UTC22:30、ad-lp-daily-learning = UTC21:45(最大60分)。
 #   15分ずらしで開始が重ならない。config への push 競合は git-push-retry.sh が吸収する。
 #   広告系の ad-pdca-daily(UTC1:10) / zerosys-ad-pdca(UTC0:40) / business-os-daily(UTC0:12) とは2時間以上離れている。
-# 注意: GitHub の cron は混雑時に間引かれることがある。LLMを使うため cron-backfill の対象外。
-#   取りこぼしは見回り(hollow-run-scan)が learning-runs.json の last_pass_at(36時間)で検知する。
+# 注意: GitHub の cron は混雑時に間引かれることがある。LLMを使うため通常の cron-backfill の対象外だが、
+#   「1日1回の予定が抜けた日にだけ1回補う」許可リスト(cron-backfill.mjs の LLM_DAILY_ONCE)に入れてある（2026-12-05）。
+#   さらに下の「今日の学習が済んでいるか」で、今日(JST)の学習が既に検証を通っていれば Claude を実行しない
+#   （二重起動しても費用は増えない。手動でもう一度回したい時は force にチェック）。
+#   それでも抜けた時は見回り(hollow-run-scan)が learning-runs.json の last_pass_at(36時間)で検知する。
 #
 # 費用と安全の上限:
 #   - job 全体 55分 / Claude 1回目 20分・2回目(再試行) 15分 / Claude の支出上限 CLAUDE_MAX_BUDGET_USD
@@ -23,7 +26,12 @@ name: ad-intelligence-daily
 on:
   schedule:
     - cron: "15 22 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "今日の学習が既に検証を通っていても、もう一度実行する"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -85,11 +93,32 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+      # 二重起動の防止: 今日(JST)の学習が既に PASS / PASS_NO_NEW なら Claude を実行しない（force 指定時を除く）
+      - name: 今日の学習が済んでいるか
+        id: today
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          done=$(node -e '
+            const fs = require("fs");
+            const d = new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
+            let r = {}; try { r = JSON.parse(fs.readFileSync("config/memory/ad-pipeline/learning-runs.json", "utf8")); } catch {}
+            const ok = (r.runs || []).some((x) => x && x.date === d && (x.result === "PASS" || x.result === "PASS_NO_NEW"));
+            process.stdout.write(ok ? "yes" : "no");')
+          if [ "${done}" = "yes" ] && [ "${FORCE}" != "true" ]; then
+            echo "今日の学習は既に検証を通っています。Claude を実行せずに終えます（もう一度回す時は force を指定）"
+            echo "done=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "done=no" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 今日の担当領域を決める（決定論）
+        if: steps.today.outputs.done != 'yes'
         run: node config/scripts/learning-rotation.mjs --write
 
       - name: 学習の実行（1回目）
         id: run1
+        if: steps.today.outputs.done != 'yes'
         env:
           NODE_OPTIONS: --import ${{ github.workspace }}/scripts/ads-change-gate-preload.mjs
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -102,6 +131,7 @@ jobs:
 
       - name: 検証（1回目）
         id: verify1
+        if: steps.today.outputs.done != 'yes'
         working-directory: config
         env:
           LEARNING_ATTEMPT: "1"
@@ -157,11 +187,16 @@ jobs:
       - name: 結果の判定
         if: always()
         env:
+          DONE: ${{ steps.today.outputs.done }}
           V1: ${{ steps.verify1.outputs.result }}
           V2: ${{ steps.verify2.outputs.result }}
           CTX1: ${{ steps.run1.outputs.context }}
           CTX2: ${{ steps.run2.outputs.context }}
         run: |
+          if [ "${DONE}" = "yes" ]; then
+            echo "毎日のマーケティング学習: 今日は既に検証を通っているため実行しませんでした"
+            exit 0
+          fi
           if [ "${V1}" = "pass" ] || [ "${V2}" = "pass" ]; then
             echo "毎日のマーケティング学習: 検証を通過しました"
             exit 0

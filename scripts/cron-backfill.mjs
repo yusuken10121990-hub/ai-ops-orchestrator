@@ -8,6 +8,15 @@
 // 対象は「無料で済む処理」だけ: 手順の中で AI（Claude）を呼ばない・Netlify へデプロイしないもの。
 // AI や Netlify を使う処理は利用料・クレジットが増えるため補わない（お金が動く判断はオーナー・SHARED_RULES 1章）。
 //
+// 例外（LLM_DAILY_ONCE）: AI を使うが「1日1回の予定が抜けた日にだけ1回補う」ことを許したワークフロー。
+//   ad-intelligence-daily.yml（毎日のマーケティング学習）だけ。2026-12-05 追加。
+//   - そのワークフロー自身の実行一覧（workflows/<file>/runs）で判定する（全体の直近100件だと他の頻繁な処理に埋もれて
+//     「起動済み」を見落とし二重起動しうるため）。一覧が取れなければ起こさない（fail-closed）。
+//   - 予定時刻以降に1回でも起動していれば（成功・失敗を問わず）起こさない。実行中・待機中も起こさない。
+//   - このプロセス内でも同じ予定に対して2回起こさない。
+//   - 費用上限はワークフロー側の既存設定（Claude 支出上限・時間上限・再試行1回）をそのまま使う。さらにワークフロー側で
+//     「今日(JST)の学習が既に検証を通っていれば Claude を実行しない」ので、重なっても費用は増えない。
+//
 // 使い方: node scripts/cron-backfill.mjs [--loop <分>] [--dry-run]
 //   --loop: その分数だけ、1分ごとに確認を続ける（1つのジョブで連続監視するため）
 import fs from 'node:fs';
@@ -67,16 +76,29 @@ export function eligible(yml) {
   if (/netlify(?:-cli)?[@ ][^\n]*deploy|netlify deploy/.test(c)) return false; // Netlify クレジットを使う
   return true;
 }
+// AI を使うが、1日1回の予定が抜けた日にだけ1回補ってよいワークフロー（上の説明）。ここ以外は増やさない。
+export const LLM_DAILY_ONCE = ['ad-intelligence-daily.yml'];
+/** 1日1回だけの cron（分・時が固定、日・月・曜日が *）か */
+export const isDailyOnce = (crons) => crons.length === 1 && /^\d+\s+\d+\s+\*\s+\*\s+\*$/.test(crons[0].trim());
 function loadTargets() {
   const out = [];
   for (const f of fs.readdirSync(WF_DIR)) {
     if (!/\.ya?ml$/.test(f) || f === SELF) continue;
     const yml = fs.readFileSync(path.join(WF_DIR, f), 'utf8');
     const crons = [...yml.matchAll(/cron:\s*["']([^"']+)["']/g)].map((m) => m[1]);
-    if (crons.length && eligible(yml)) out.push({ file: f, crons });
+    if (!crons.length) continue;
+    if (eligible(yml)) out.push({ file: f, crons });
+    else if (LLM_DAILY_ONCE.includes(f) && /workflow_dispatch/.test(code(yml)) && isDailyOnce(crons)) out.push({ file: f, crons, llm: true });
   }
   return out;
 }
+/** 起こすべきか: 実行中・待機中が無く、予定時刻以降に1回も起動していないときだけ true */
+export function shouldDispatch(mine, due) {
+  if (mine.some((r) => r.status !== 'completed')) return false; // 実行中・待機中
+  if (mine.some((r) => new Date(r.created_at) >= due)) return false; // 予定以降に起動済み（成功・失敗を問わない）
+  return true;
+}
+const dispatchedFor = new Map(); // file -> 補った予定時刻(ISO)。同じ予定に2回起こさない
 
 function tick(targets, log) {
   const now = new Date();
@@ -84,16 +106,25 @@ function tick(targets, log) {
   for (const t of targets) {
     const due = lastDue(t.crons, now);
     if (!due || (now - due) / 60000 < GRACE_MIN) continue;
-    const mine = runs.filter((r) => r.path && r.path.endsWith('/' + t.file));
-    if (mine.some((r) => r.status !== 'completed')) continue; // 実行中・待機中
-    if (mine.some((r) => new Date(r.created_at) >= due)) continue; // 予定以降に起動済み
-    log.push(`${now.toISOString()} ${t.file}: 予定 ${due.toISOString()} の起動が無い → 起動`);
+    if (dispatchedFor.get(t.file) === due.toISOString()) continue;
+    // AI を使うものは自分の実行一覧で確かめる（取れなければ例外→この回は起こさない）
+    let mine;
+    if (t.llm) {
+      try { mine = JSON.parse(gh(['api', `repos/${REPO}/actions/workflows/${t.file}/runs?per_page=20`, '--jq', '[.workflow_runs[] | {path, status, created_at}]'])); }
+      catch (e) { log.push(`${now.toISOString()} ${t.file}: 実行一覧が取れないため起こさない（${String(e.message).slice(0, 80)}）`); continue; }
+    } else mine = runs.filter((r) => r.path && r.path.endsWith('/' + t.file));
+    if (!shouldDispatch(mine, due)) continue;
+    log.push(`${now.toISOString()} ${t.file}: 予定 ${due.toISOString()} の起動が無い → 起動${t.llm ? '（AIを使う処理・この予定に1回だけ）' : ''}`);
+    dispatchedFor.set(t.file, due.toISOString());
     if (!DRY) gh(['api', '-X', 'POST', `repos/${REPO}/actions/workflows/${t.file}/dispatches`, '-f', `ref=${REF}`]);
   }
 }
 
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+if (!isMain) { /* テストから import したときは何もしない */ } else {
 const targets = loadTargets();
-console.log(`[cron-backfill] 対象（無料で済む定期処理）${targets.length} 件: ${targets.map((t) => t.file).join(', ')}`);
+console.log(`[cron-backfill] 対象（無料で済む定期処理）${targets.filter((t) => !t.llm).length} 件: ${targets.filter((t) => !t.llm).map((t) => t.file).join(', ')}`);
+console.log(`[cron-backfill] 対象（AIを使うが抜けた日に1回だけ補う）${targets.filter((t) => t.llm).length} 件: ${targets.filter((t) => t.llm).map((t) => t.file).join(', ') || 'なし'}`);
 const end = Date.now() + LOOP_MIN * 60000;
 let fails = 0;
 do {
@@ -103,3 +134,4 @@ do {
   if (fails >= 5) { console.log('::error::cron-backfill が5回続けて確認できませんでした'); process.exit(1); }
   if (Date.now() < end) await new Promise((r) => setTimeout(r, 60000));
 } while (Date.now() < end);
+}

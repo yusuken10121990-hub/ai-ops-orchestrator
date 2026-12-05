@@ -56,7 +56,42 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: node scripts/automation-health-check.mjs
 
+      # 2026-12-05 SHARED_RULES 51章: 全定期処理の見回り（クラウドだけで完結・1日1回）。
+      # 失敗・古い・一度も動いていない・止められている・「成功」表示で中身が空・警告の放置を、登録なしで全部見つける。
+      # 問題は1件の issue にまとめて載せ続け（直ったら自動で閉じる）、原因調査と修正を作業リストへ登録する。
+      - name: Patrol all scheduled workflows (hollow-run-scan, once a day)
+        id: patrol
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HRS_ROOT: config
+          HRS_OUT: config/memory/hollow-run-scan.json
+        run: |
+          last=$(node -e "try{process.stdout.write(require('./config/memory/hollow-run-scan.json').at||'')}catch{}")
+          if [ -n "$last" ] && [ $(( $(date +%s) - $(date -d "$last" +%s) )) -lt 72000 ]; then
+            echo "patrol: 前回 $last から20時間未満のため今回は見回りなし（1日1回）"
+            echo "ran=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+          set +e
+          node config/scripts/hollow-run-scan.mjs | tee /tmp/patrol.txt
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Report patrol results (one issue, auto-close when clean)
+        if: steps.patrol.outputs.ran == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node config/scripts/patrol-report.mjs config/memory/hollow-run-scan.json "${{ github.repository }}"
+
+      - name: Fail visibly when patrol found problems
+        if: steps.patrol.outputs.ran == 'true' && steps.patrol.outputs.rc != '0'
+        run: |
+          echo "::error::見回りで動いていない定期処理が見つかりました（issue『[見回り] 動いていない定期処理』を参照）"
+          exit 1
+
       - name: Commit & push automation-health-status.json to config repo
+        if: always()
         working-directory: config
         run: |
           git config user.name "github-actions[bot]"

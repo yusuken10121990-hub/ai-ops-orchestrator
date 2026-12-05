@@ -1,0 +1,170 @@
+name: ad-order-run
+
+# 予算の広告案件の実行担当（2026-12-05 オーナー指示・ai-ops-config SHARED_RULES 52章）。
+# 1) 決定論の事前確認（認証・請求・計測・主要成果の計測・見張り・遷移先）を先に行い、
+#    通らない案件は BLOCKED_* と理由を台帳に残して終わる（AIは呼ばない＝費用ゼロ）。
+# 2) 事前確認が通った案件だけ、SKILL ad-order-run を ADS_OWNER_ORDER_ID=案件ID で実行する。
+#    広告の変更系APIは ads-change-gate（preload と各repoの client.js）を通り、案件IDのある実行だけ通る。
+# dry_run=true: 本番台帳に触らない模擬案件で、事前確認だけを実接続（読み取りのみ）で行う。
+#    ADS_OWNER_ORDER_ID を付けないため、広告への書き込みは関所で必ず拒否される。
+# 土台は zerosys-ad-pdca.yml（origin/master）の clone / 鍵 / 実行部分。
+on:
+  workflow_dispatch:
+    inputs:
+      order_id:
+        description: "案件ID（空なら進行中の案件を順に確認）"
+        required: false
+        default: ""
+      dry_run:
+        description: "true なら書き込みなし・事前確認だけ（模擬案件）"
+        required: false
+        default: "false"
+  schedule:
+    - cron: "52 1 * * *"   # JST 10:52（zerosys-ad-pdca 09:40 の後）
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ad-order-run
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout orchestrator (public, scripts only)
+        uses: actions/checkout@v7
+
+      - name: Setup SSH deploy keys
+        env:
+          CONFIG_DEPLOY_KEY: ${{ secrets.CONFIG_DEPLOY_KEY }}
+          AI_BUSINESS_OPS_DEPLOY_KEY: ${{ secrets.AI_BUSINESS_OPS_DEPLOY_KEY }}
+          SALES_RESEARCH_DEPLOY_KEY: ${{ secrets.SALES_RESEARCH_DEPLOY_KEY }}
+          META_ADS_DEPLOY_KEY: ${{ secrets.META_ADS_DEPLOY_KEY }}
+        run: |
+          chmod +x scripts/setup-ssh-keys.sh
+          scripts/setup-ssh-keys.sh
+
+      - name: Checkout private config repo via deploy key (SSH)
+        run: git clone --depth 1 --branch main git@config-gh:yusuken10121990-hub/ai-ops-config.git config
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Decide targets
+        id: targets
+        env:
+          IN_ORDER: ${{ github.event.inputs.order_id }}
+          IN_DRY: ${{ github.event.inputs.dry_run }}
+        run: |
+          if [ "${IN_DRY}" = "true" ]; then
+            echo "mode=dry_run" >> "$GITHUB_OUTPUT"; echo "orders=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ -n "${IN_ORDER}" ]; then ids="${IN_ORDER}"; else ids="$(node config/scripts/ad-order.mjs workable)"; fi
+          echo "mode=run" >> "$GITHUB_OUTPUT"
+          echo "orders=${ids}" >> "$GITHUB_OUTPUT"
+          echo "対象の案件: ${ids:-なし}"
+
+      - name: Checkout ai-business (ai-business-ops + sales-research-tool + meta-ads)
+        if: steps.targets.outputs.mode == 'dry_run' || steps.targets.outputs.orders != ''
+        run: |
+          chmod +x scripts/checkout-ai-business.sh
+          scripts/checkout-ai-business.sh
+
+      - name: Install deps and write ephemeral .env (never committed)
+        if: steps.targets.outputs.mode == 'dry_run' || steps.targets.outputs.orders != ''
+        env:
+          META_APP_ID: ${{ secrets.META_APP_ID }}
+          META_APP_SECRET: ${{ secrets.META_APP_SECRET }}
+          META_SYSTEM_USER_TOKEN: ${{ secrets.META_SYSTEM_USER_TOKEN }}
+          META_AD_ACCOUNT_ID: ${{ secrets.META_AD_ACCOUNT_ID }}
+          META_API_VERSION: ${{ secrets.META_API_VERSION }}
+          META_PAGE_ID: ${{ secrets.META_PAGE_ID }}
+          META_IG_ACCOUNT_ID: ${{ secrets.META_IG_ACCOUNT_ID }}
+          META_PIXEL_ID: ${{ secrets.META_PIXEL_ID }}
+          GOOGLE_ADS_DEVELOPER_TOKEN: ${{ secrets.GOOGLE_ADS_DEVELOPER_TOKEN }}
+          GOOGLE_ADS_CLIENT_ID: ${{ secrets.GOOGLE_ADS_CLIENT_ID }}
+          GOOGLE_ADS_CLIENT_SECRET: ${{ secrets.GOOGLE_ADS_CLIENT_SECRET }}
+          GOOGLE_ADS_REFRESH_TOKEN: ${{ secrets.GOOGLE_ADS_REFRESH_TOKEN }}
+          GOOGLE_ADS_LOGIN_CUSTOMER_ID: ${{ secrets.GOOGLE_ADS_LOGIN_CUSTOMER_ID }}
+          GOOGLE_ADS_CUSTOMER_ID: ${{ secrets.GOOGLE_ADS_CUSTOMER_ID }}
+        run: |
+          for d in meta-ads google-ads; do
+            if [ -f "${AI_BUSINESS_DIR}/${d}/package.json" ]; then
+              (cd "${AI_BUSINESS_DIR}/${d}" && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund))
+            fi
+          done
+          M="${AI_BUSINESS_DIR}/meta-ads/.env"; : > "$M"
+          for k in META_APP_ID META_APP_SECRET META_SYSTEM_USER_TOKEN META_AD_ACCOUNT_ID META_PAGE_ID META_IG_ACCOUNT_ID META_PIXEL_ID; do printf '%s=%s\n' "$k" "${!k}" >> "$M"; done
+          printf 'META_API_VERSION=%s\n' "${META_API_VERSION:-v21.0}" >> "$M"
+          G="${AI_BUSINESS_DIR}/google-ads/.env"; : > "$G"
+          for k in GOOGLE_ADS_DEVELOPER_TOKEN GOOGLE_ADS_CLIENT_ID GOOGLE_ADS_CLIENT_SECRET GOOGLE_ADS_REFRESH_TOKEN GOOGLE_ADS_LOGIN_CUSTOMER_ID GOOGLE_ADS_CUSTOMER_ID; do printf '%s=%s\n' "$k" "${!k}" >> "$G"; done
+
+      - name: Preflight (deterministic, read-only)
+        id: pre
+        if: steps.targets.outputs.mode == 'dry_run' || steps.targets.outputs.orders != ''
+        env:
+          NODE_OPTIONS: --import ${{ github.workspace }}/scripts/ads-change-gate-preload.mjs
+          META_SYSTEM_USER_TOKEN: ${{ secrets.META_SYSTEM_USER_TOKEN }}
+          META_AD_ACCOUNT_ID: ${{ secrets.META_AD_ACCOUNT_ID }}
+          META_API_VERSION: ${{ secrets.META_API_VERSION }}
+          MODE: ${{ steps.targets.outputs.mode }}
+          ORDERS: ${{ steps.targets.outputs.orders }}
+        run: |
+          if [ "${MODE}" = "dry_run" ]; then
+            # 書き込みなし: ADS_OWNER_ORDER_ID を付けない（関所が全書き込みを拒否する）
+            node config/scripts/ad-order.mjs preflight --dry-run --save
+            echo "ready=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ready=""
+          for id in ${ORDERS}; do
+            if node config/scripts/ad-order.mjs preflight --order "${id}"; then ready="${ready} ${id}"; fi
+          done
+          echo "ready=${ready# }" >> "$GITHUB_OUTPUT"
+          echo "事前確認が通った案件: ${ready:-なし}"
+
+      - name: Run ad-order-run (only for orders that passed preflight; one per run)
+        if: steps.targets.outputs.mode == 'run' && steps.pre.outputs.ready != ''
+        env:
+          NODE_OPTIONS: --import ${{ github.workspace }}/scripts/ads-change-gate-preload.mjs
+          READY: ${{ steps.pre.outputs.ready }}
+          CLAUDE_TIMEOUT_SECONDS: "2400"
+          CLAUDE_STREAM_PROGRESS: "1"
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GATE_URL: ${{ secrets.GATE_URL }}
+          GATE_AGENT_KEY: ${{ secrets.GATE_AGENT_KEY }}
+          META_SYSTEM_USER_TOKEN: ${{ secrets.META_SYSTEM_USER_TOKEN }}
+          META_AD_ACCOUNT_ID: ${{ secrets.META_AD_ACCOUNT_ID }}
+          META_API_VERSION: ${{ secrets.META_API_VERSION }}
+        run: |
+          id="${READY%% *}"
+          echo "実行する案件: ${id}"
+          export ADS_OWNER_ORDER_ID="${id}"
+          chmod +x scripts/run-loop.sh
+          bash scripts/run-loop.sh ad-order-run
+
+      - name: Commit & push ledger to private config repo (SSH)
+        if: always() && steps.targets.outcome == 'success'
+        working-directory: config
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no changes to commit"
+          else
+            git commit -m "chore: ad-order-run update ($(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M JST'))"
+            bash ../scripts/git-push-retry.sh git@config-gh:yusuken10121990-hub/ai-ops-config.git main
+          fi
+
+      - name: Sync ai-business changes back (only after a real run)
+        if: steps.targets.outputs.mode == 'run' && steps.pre.outputs.ready != ''
+        run: |
+          chmod +x scripts/sync-ai-business.sh
+          scripts/sync-ai-business.sh

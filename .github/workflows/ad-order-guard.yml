@@ -1,0 +1,124 @@
+name: ad-order-guard
+
+# 予算の広告案件の見張り（2026-12-05 オーナー指示・ai-ops-config SHARED_RULES 52章）。
+# 決定論のスクリプトだけ（AIは呼ばない）。案件の全媒体の支出を読み取り、上限の85%到達・
+# 次の確認までの超過見込み・期間終了で、その案件のキャンペーンを一時停止（PAUSED のみ・
+# ADS_SAFETY_STOP_REASON）して STOPPED_BUDGET / ENDED を台帳に保存する。自動再開はしない。
+# 支出を読めない時は MONITOR_BLOCKED として issue を立て、ジョブも失敗で終える（成功で抜けない・51章）。
+# 案件が無い時は台帳を確認して数秒で終わる（記録の更新は1日1回）。
+# 毎時の予定は GitHub に間引かれるため cron-backfill が補う（AIを呼ばない処理なので対象になる）。
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ad-order-guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout orchestrator (public, scripts only)
+        uses: actions/checkout@v7
+
+      - name: Setup SSH deploy keys
+        env:
+          CONFIG_DEPLOY_KEY: ${{ secrets.CONFIG_DEPLOY_KEY }}
+          AI_BUSINESS_OPS_DEPLOY_KEY: ${{ secrets.AI_BUSINESS_OPS_DEPLOY_KEY }}
+        run: |
+          chmod +x scripts/setup-ssh-keys.sh
+          scripts/setup-ssh-keys.sh
+
+      - name: Checkout private config repo via deploy key (SSH)
+        run: git clone --depth 1 --branch main git@config-gh:yusuken10121990-hub/ai-ops-config.git config
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Which platforms need watching
+        id: needs
+        run: |
+          n="$(node config/scripts/ad-order-guard.mjs --needs)"
+          echo "platforms=${n}" >> "$GITHUB_OUTPUT"
+          echo "見張りが要る媒体: ${n}"
+
+      # Google の支出は既存の google-ads/client.js（ads-change-gate 付き）で読むため、Google の案件がある時だけ用意する
+      - name: Prepare Google Ads reader (only when a google allocation exists)
+        if: contains(steps.needs.outputs.platforms, 'google')
+        env:
+          GOOGLE_ADS_DEVELOPER_TOKEN: ${{ secrets.GOOGLE_ADS_DEVELOPER_TOKEN }}
+          GOOGLE_ADS_CLIENT_ID: ${{ secrets.GOOGLE_ADS_CLIENT_ID }}
+          GOOGLE_ADS_CLIENT_SECRET: ${{ secrets.GOOGLE_ADS_CLIENT_SECRET }}
+          GOOGLE_ADS_REFRESH_TOKEN: ${{ secrets.GOOGLE_ADS_REFRESH_TOKEN }}
+          GOOGLE_ADS_LOGIN_CUSTOMER_ID: ${{ secrets.GOOGLE_ADS_LOGIN_CUSTOMER_ID }}
+          GOOGLE_ADS_CUSTOMER_ID: ${{ secrets.GOOGLE_ADS_CUSTOMER_ID }}
+        run: |
+          git clone --depth 1 --branch main git@ai-business-ops-gh:yusuken10121990-hub/ai-business-ops.git ai-business-ops
+          mkdir -p ai-business && cp -r ai-business-ops/google-ads ai-business/google-ads
+          (cd ai-business/google-ads && (npm ci --no-audit --no-fund || npm install --no-audit --no-fund))
+          G="ai-business/google-ads/.env"; : > "$G"
+          for k in GOOGLE_ADS_DEVELOPER_TOKEN GOOGLE_ADS_CLIENT_ID GOOGLE_ADS_CLIENT_SECRET GOOGLE_ADS_REFRESH_TOKEN GOOGLE_ADS_LOGIN_CUSTOMER_ID GOOGLE_ADS_CUSTOMER_ID; do
+            printf '%s=%s\n' "$k" "${!k}" >> "$G"
+          done
+
+      - name: Run ad-order-guard (decision-only, pause-only writes through ads-change-gate)
+        id: guard
+        env:
+          NODE_OPTIONS: --import ${{ github.workspace }}/scripts/ads-change-gate-preload.mjs
+          AI_BUSINESS_DIR: ${{ github.workspace }}/ai-business
+          META_SYSTEM_USER_TOKEN: ${{ secrets.META_SYSTEM_USER_TOKEN }}
+          META_AD_ACCOUNT_ID: ${{ secrets.META_AD_ACCOUNT_ID }}
+          META_API_VERSION: ${{ secrets.META_API_VERSION }}
+        run: |
+          set +e
+          node config/scripts/ad-order-guard.mjs
+          rc=$?
+          echo "rc=${rc}" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Open or update an issue when spend cannot be confirmed
+        if: steps.guard.outputs.rc == '2'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="[自動] 予算の広告案件: 支出を確認できない（新規支出は停止中）"
+          body="$(node -e 'const s=require("./config/memory/ad-orders/guard-status.json");console.log(["見張りの結果: "+s.status+"（"+s.generated_at+"）",...s.alerts.map(a=>"- "+(a.order_id||"-")+" "+a.code+" "+(a.reason||"")),"","支出を確認できるまで、この案件の新規支出操作は禁止されています。認証・接続を直すと次の見張りで自動的に解除されます。"].join("\n"))')"
+          existing=$(gh issue list -R "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+          if [ -n "${existing}" ]; then gh issue comment -R "${GITHUB_REPOSITORY}" "${existing}" --body "${body}"; else gh issue create -R "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"; fi
+
+      - name: Close the issue when spend is readable again
+        if: steps.guard.outputs.rc == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="[自動] 予算の広告案件: 支出を確認できない（新規支出は停止中）"
+          existing=$(gh issue list -R "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty')
+          if [ -n "${existing}" ]; then gh issue comment -R "${GITHUB_REPOSITORY}" "${existing}" --body "支出の確認が復旧しました。自動で閉じます。" && gh issue close -R "${GITHUB_REPOSITORY}" "${existing}"; fi
+
+      - name: Commit & push ledger / status to private config repo (SSH)
+        working-directory: config
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add memory/ad-orders
+          if git diff --cached --quiet; then
+            echo "no changes to commit"
+          else
+            git commit -m "chore: ad-order-guard update ($(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M JST'))"
+            bash ../scripts/git-push-retry.sh git@config-gh:yusuken10121990-hub/ai-ops-config.git main
+          fi
+
+      - name: Fail the job when spend could not be confirmed (do not report success)
+        if: steps.guard.outputs.rc == '2'
+        run: |
+          echo "::error::予算の広告案件の支出を確認できませんでした（MONITOR_BLOCKED）。issue を確認してください。"
+          exit 1
